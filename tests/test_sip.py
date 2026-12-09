@@ -2,6 +2,7 @@
 
 from unittest.mock import Mock
 
+from voip_utils.codec import PCMA_CODEC, PCMU_CODEC, opus_codec
 from voip_utils.sip import (
     CallInfo,
     SdpInfo,
@@ -9,6 +10,7 @@ from voip_utils.sip import (
     SipEndpoint,
     SipMessage,
     get_header,
+    get_rtp_info,
     get_sip_endpoint,
     parse_via_header,
 )
@@ -717,3 +719,127 @@ def test_datagram_from_our_own_address_is_dropped():
 
     assert not protocol.calls
     transport.sendto.assert_not_called()
+
+
+def _invite_with_sdp(*sdp_lines: str) -> bytes:
+    """Build an INVITE from the peer with the given SDP lines as its body."""
+    body = _CRLF.join(["v=0", "s=Talk", "c=IN IP4 192.168.1.50", "t=0 0", *sdp_lines])
+    invite_lines = [
+        f"INVITE sip:homeassistant@{_LISTENER[0]}:{_LISTENER[1]} SIP/2.0",
+        f"Via: SIP/2.0/UDP {_PEER[0]}:{_PEER[1]}",
+        "From: sip:phone@192.168.1.50",
+        "Contact: sip:phone@192.168.1.50",
+        f"To: sip:homeassistant@{_LISTENER[0]}",
+        "Call-ID: 100",
+        "CSeq: 50 INVITE",
+        "Content-Type: application/sdp",
+        f"Content-Length: {len(body)}",
+        "",
+    ]
+    return (_CRLF.join(invite_lines) + _CRLF + body).encode("utf-8")
+
+
+def test_invite_with_opus_and_g711_uses_opus():
+    protocol, _ = _connected_protocol()
+
+    protocol.datagram_received(
+        _invite_with_sdp(
+            "m=audio 5004 RTP/AVP 0 8 107",
+            "a=rtpmap:107 opus/48000/2",
+        ),
+        _PEER,
+    )
+
+    assert protocol.calls[0].codec == opus_codec(107)
+    assert protocol.calls[0].opus_payload_type == 107
+
+
+def test_invite_with_only_g711_uses_g711():
+    """A phone without Opus, like an older Yealink, offers PCMU and PCMA."""
+    protocol, _ = _connected_protocol()
+
+    protocol.datagram_received(
+        _invite_with_sdp(
+            "m=audio 5004 RTP/AVP 0 8 18 101",
+            "a=rtpmap:0 PCMU/8000",
+            "a=rtpmap:8 PCMA/8000",
+            "a=rtpmap:18 G729/8000",
+            "a=rtpmap:101 telephone-event/8000",
+        ),
+        _PEER,
+    )
+
+    assert protocol.calls[0].codec == PCMU_CODEC
+
+
+def test_invite_without_known_codec_keeps_opus_default():
+    """Unchanged behaviour: without Opus or G.711, Opus 123 is assumed."""
+    protocol, _ = _connected_protocol()
+
+    protocol.datagram_received(_invite_with_sdp("m=audio 5004 RTP/AVP 18"), _PEER)
+
+    assert protocol.calls[0].codec == opus_codec(123)
+
+
+def test_answer_with_g711():
+    protocol, transport = _connected_protocol()
+    protocol.datagram_received(
+        _invite_with_sdp("m=audio 5004 RTP/AVP 8 0"),
+        _PEER,
+    )
+    call_info = protocol.calls[0]
+    assert call_info.codec == PCMA_CODEC
+
+    protocol.answer(call_info, 12345)
+
+    response = transport.sendto.call_args[0][0].decode()
+    assert "m=audio 12345 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n" in response
+
+
+def test_outgoing_call_offers_g711_after_opus():
+    protocol, transport = _connected_protocol()
+
+    protocol.outgoing_call(
+        get_sip_endpoint("192.168.1.10", port=5060, username="homeassistant"),
+        get_sip_endpoint("192.168.1.50", port=5060, username="phone"),
+        rtp_port=5004,
+    )
+
+    invite = transport.sendto.call_args[0][0].decode()
+    assert "m=audio 5004 RTP/AVP 123 96 0 8 101 103 104\r\n" in invite
+    assert "a=rtpmap:0 PCMU/8000\r\n" in invite
+    assert "a=rtpmap:8 PCMA/8000\r\n" in invite
+
+
+def test_get_rtp_info_from_g711_answer():
+    rtp_info = get_rtp_info(
+        _CRLF.join(
+            [
+                "v=0",
+                "c=IN IP4 192.168.1.50",
+                "m=audio 5004 RTP/AVP 0 101",
+                "a=rtpmap:0 PCMU/8000",
+                "a=rtpmap:101 telephone-event/8000",
+            ]
+        )
+    )
+
+    assert rtp_info.codec == PCMU_CODEC
+    assert (rtp_info.rtp_ip, rtp_info.rtp_port) == ("192.168.1.50", 5004)
+
+
+def test_incoming_call_uses_the_last_opus_payload_type():
+    """Unchanged behaviour: an INVITE with several Opus types uses the last one."""
+    protocol, _ = _connected_protocol()
+
+    protocol.datagram_received(
+        _invite_with_sdp(
+            "m=audio 5004 RTP/AVP 96 123",
+            "a=rtpmap:96 opus/48000/2",
+            "a=rtpmap:123 opus/48000/2",
+        ),
+        _PEER,
+    )
+
+    assert protocol.calls[0].opus_payload_type == 123
+    assert protocol.calls[0].codec == opus_codec(123)

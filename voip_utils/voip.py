@@ -8,12 +8,19 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, Callable, Optional, Set, cast
 
+from .codec import RtpCodec, opus_codec
 from .const import OPUS_PAYLOAD_TYPE
 from .error import RtpError, VoipError
-from .rtp_audio import RtpOpusInput, RtpOpusOutput
+from .rtp_audio import (
+    RtpInput,
+    RtpOpusInput,
+    RtpOpusOutput,
+    RtpOutput,
+    create_rtp_input,
+    create_rtp_output,
+)
 from .sip import CallInfo, SdpInfo, SipDatagramProtocol
 from .util import is_ipv4_address
 
@@ -180,9 +187,16 @@ class VoipDatagramProtocol(SipDatagramProtocol):
         )
         self._rtcp_protocol = cast(RtcpDatagramProtocol, rtcp_protocol)
 
+        def rtp_protocol_factory() -> asyncio.Protocol:
+            protocol = protocol_factory(call_info, rtcp_state)
+            if isinstance(protocol, RtpDatagramProtocol) and call_info.codec:
+                # Use the codec negotiated in SDP, before any audio arrives
+                protocol.set_codec(call_info.codec)
+            return protocol
+
         # RTP server
         _, rtp_protocol = await loop.create_datagram_endpoint(
-            partial(protocol_factory, call_info, rtcp_state),
+            rtp_protocol_factory,
             (rtp_ip, rtp_port),
         )
         self._rtp_protocol = cast(RtpDatagramProtocol, rtp_protocol)
@@ -214,6 +228,7 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         opus_payload_type: int = OPUS_PAYLOAD_TYPE,
         rtcp_state: Optional[RtcpState] = None,
         create_task: Callable[[Coroutine], asyncio.Task] | None = None,
+        codec: Optional[RtpCodec] = None,
     ) -> None:
         """Set up RTP server."""
         self.rtcp_state = rtcp_state
@@ -233,14 +248,32 @@ class RtpDatagramProtocol(asyncio.DatagramProtocol, ABC):
         self.addr: Any = None
 
         self._audio_queue: "asyncio.Queue[bytes]" = asyncio.Queue()
-        self._rtp_input = RtpOpusInput(opus_payload_type=opus_payload_type)
-        self._rtp_output = RtpOpusOutput(opus_payload_type=opus_payload_type)
+        if codec is None:
+            codec = opus_codec(opus_payload_type)
+        self._rtp_input: RtpInput = create_rtp_input(codec)
+        self._rtp_output: RtpOutput = create_rtp_output(codec)
         self._create_task = create_task or asyncio.create_task
         self._sender_task = None
         self._output_audio_queue: asyncio.Queue = asyncio.Queue()
         self._rtp_queue: asyncio.Queue = asyncio.Queue()
         self._pending_audio_events: set[threading.Event] = set()
         self._is_connected: bool = False
+
+    def set_codec(self, codec: RtpCodec) -> None:
+        """Encode and decode audio with the codec negotiated for a call."""
+        if (
+            not codec.is_g711
+            and isinstance(self._rtp_input, RtpOpusInput)
+            and isinstance(self._rtp_output, RtpOpusOutput)
+        ):
+            # Keep the Opus encoder and decoder, only the payload type can differ
+            self._rtp_input.opus_payload_type = codec.payload_type
+            self._rtp_output.opus_payload_type = codec.payload_type
+            return
+
+        _LOGGER.debug("Using codec %s", codec)
+        self._rtp_input = create_rtp_input(codec)
+        self._rtp_output = create_rtp_output(codec)
 
     def disconnect(self):
         self._is_connected = False

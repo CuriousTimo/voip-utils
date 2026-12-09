@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
+from .codec import PCMA_CODEC, PCMU_CODEC, RtpCodec, get_g711_codec, opus_codec
 from .const import OPUS_PAYLOAD_TYPE
 from .error import VoipError
 from .util import is_ipv4_address
@@ -193,6 +194,12 @@ class CallInfo:
     via_port: int | None = None
     # Source address of the datagram this call arrived on. None for calls we placed.
     peer_address: Tuple[str, int] | None = None
+    # Audio codec of the call. None means Opus with opus_payload_type.
+    codec: RtpCodec | None = None
+
+    def __post_init__(self) -> None:
+        if self.codec is None:
+            self.codec = opus_codec(self.opus_payload_type)
 
     @property
     def caller_rtcp_port(self) -> int:
@@ -241,6 +248,10 @@ class RtpInfo:
     rtp_ip: str | None
     rtp_port: int | None
     payload_type: int | None
+    codec: RtpCodec | None = None
+    # Opus payload types in rtpmap order, and the first G.711 codec offered
+    opus_payload_types: list[int] = field(default_factory=list)
+    g711_codec: RtpCodec | None = None
 
 
 def get_sip_endpoint(
@@ -340,41 +351,55 @@ def get_response_port(call_info: CallInfo) -> int:
 
 
 def get_rtp_info(body: str) -> RtpInfo:
-    body_lines = body.splitlines()
+    """Parse the audio part of an SDP body.
+
+    The codec is Opus when offered (the first Opus payload type), otherwise
+    the first G.711 codec offered, otherwise Opus with the default payload type.
+    """
     rtp_ip = None
     rtp_port = None
-    opus_payload_type = None
-    opus_payload_types_detected = []
-    for line in body_lines:
-        line = line.strip()
-        if not line:
-            continue
-
-        key, _, value = line.partition("=")
+    formats: list[int] = []
+    encodings: dict[int, str] = {}
+    opus_payload_types: list[int] = []
+    for line in body.splitlines():
+        key, _, value = line.strip().partition("=")
         if key == "m":
             parts = value.split()
-            if parts[0] == "audio":
+            if len(parts) > 1 and parts[0] == "audio":
                 rtp_port = int(parts[1])
+                formats = [int(fmt) for fmt in parts[3:] if fmt.isdigit()]
         elif key == "c":
             parts = value.split()
             if len(parts) > 2:
                 rtp_ip = parts[2]
         elif key == "a" and value.startswith("rtpmap:"):
             # a=rtpmap:123 opus/48000/2
-            codec_str = value.split(":", maxsplit=1)[1]
-            codec_parts = codec_str.split()
-            if (len(codec_parts) > 1) and (codec_parts[1].lower().startswith("opus")):
-                opus_payload_types_detected.append(int(codec_parts[0]))
-                _LOGGER.debug("Detected OPUS payload type as %s", opus_payload_type)
+            codec_parts = value.split(":", maxsplit=1)[1].split()
+            if len(codec_parts) > 1 and codec_parts[0].isdigit():
+                payload_type = int(codec_parts[0])
+                encodings[payload_type] = codec_parts[1].split("/")[0]
+                if codec_parts[1].lower().startswith("opus"):
+                    opus_payload_types.append(payload_type)
 
-    if len(opus_payload_types_detected) > 0:
-        opus_payload_type = opus_payload_types_detected[0]
-        _LOGGER.debug("Using first detected payload type: %s", opus_payload_type)
+    g711 = get_g711_codec(formats, encodings)
+    if opus_payload_types:
+        codec = opus_codec(opus_payload_types[0])
+    elif g711 is not None:
+        codec = g711
     else:
-        opus_payload_type = OPUS_PAYLOAD_TYPE
-        _LOGGER.debug("Using default payload type: %s", opus_payload_type)
+        codec = opus_codec(OPUS_PAYLOAD_TYPE)
+    _LOGGER.debug("Detected codec %s", codec)
 
-    return RtpInfo(rtp_ip=rtp_ip, rtp_port=rtp_port, payload_type=opus_payload_type)
+    return RtpInfo(
+        rtp_ip=rtp_ip,
+        rtp_port=rtp_port,
+        payload_type=(
+            opus_payload_types[0] if opus_payload_types else OPUS_PAYLOAD_TYPE
+        ),
+        codec=codec,
+        opus_payload_types=opus_payload_types,
+        g711_codec=g711,
+    )
 
 
 def get_header(headers: dict[str, str], name: str) -> tuple[str, str] | None:
@@ -413,12 +438,14 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             "s=Talk",
             f"c=IN IP4 {source.host}",
             "t=0 0",
-            f"m=audio {rtp_port} RTP/AVP 123 96 101 103 104",
+            f"m=audio {rtp_port} RTP/AVP 123 96 0 8 101 103 104",
             "a=sendrecv",
             "a=rtpmap:96 opus/48000/2",
             "a=fmtp:96 useinbandfec=0",
             "a=rtpmap:123 opus/48000/2",
             "a=fmtp:123 maxplaybackrate=16000",
+            f"a=rtpmap:{PCMU_CODEC.rtpmap}",
+            f"a=rtpmap:{PCMA_CODEC.rtpmap}",
             "a=rtpmap:101 telephone-event/48000",
             "a=rtpmap:103 telephone-event/16000",
             "a=rtpmap:104 telephone-event/8000",
@@ -624,34 +651,24 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
                 _LOGGER.debug("Incoming call from endpoint=%s", caller_endpoint)
 
-                # Extract caller's RTP port from SDP.
+                # Extract caller's RTP port and codec from SDP.
                 # See: https://datatracker.ietf.org/doc/html/rfc2327
-                caller_rtp_port: Optional[int] = None
-                opus_payload_type = OPUS_PAYLOAD_TYPE
-                body_lines = smsg.body.splitlines()
-                for line in body_lines:
-                    line = line.strip()
-                    if line:
-                        key, value = line.split("=", maxsplit=1)
-                        if key == "m":
-                            parts = value.split()
-                            if parts[0] == "audio":
-                                caller_rtp_port = int(parts[1])
-                        elif key == "a" and value.startswith("rtpmap:"):
-                            # a=rtpmap:123 opus/48000/2
-                            codec_str = value.split(":", maxsplit=1)[1]
-                            codec_parts = codec_str.split()
-                            if (len(codec_parts) > 1) and (
-                                codec_parts[1].lower().startswith("opus")
-                            ):
-                                opus_payload_type = int(codec_parts[0])
-                                _LOGGER.debug(
-                                    "Detected OPUS payload type as %s",
-                                    opus_payload_type,
-                                )
-
+                rtp_info = get_rtp_info(smsg.body)
+                caller_rtp_port = rtp_info.rtp_port
                 if caller_rtp_port is None:
                     raise VoipError("No caller RTP port")
+
+                # Opus is preferred. Incoming calls have always used the last
+                # Opus payload type the caller lists, so that stays as it is.
+                opus_payload_type = OPUS_PAYLOAD_TYPE
+                codec = None
+                if rtp_info.opus_payload_types:
+                    opus_payload_type = rtp_info.opus_payload_types[-1]
+                elif rtp_info.g711_codec is not None:
+                    codec = rtp_info.g711_codec
+                _LOGGER.debug(
+                    "Incoming call codec: %s", codec or opus_codec(opus_payload_type)
+                )
 
                 # Extract host from ruri
                 # sip:user@123.123.123.123:1234
@@ -687,6 +704,7 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                         via_host=via_host,
                         via_port=via_port,
                         peer_address=addr,
+                        codec=codec,
                     )
                 )
             elif method is None:
@@ -781,10 +799,11 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                         caller_rtp_port=remote_rtp_port,
                         server_ip=remote_rtp_ip,
                         headers=smsg.headers,
-                        opus_payload_type=opus_payload_type,  # Should probably update this to eventually support more codecs
+                        opus_payload_type=opus_payload_type,
                         local_rtp_ip=local_endpoint.host,
                         local_rtp_port=local_rtp_port,
                         peer_address=addr,
+                        codec=rtp_info.codec,
                     )
                 )
             elif method == "bye":
@@ -890,6 +909,8 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
         if self.transport is None:
             return
 
+        codec = call_info.codec or opus_codec(call_info.opus_payload_type)
+
         # SDP = Session Description Protocol
         # See: https://datatracker.ietf.org/doc/html/rfc2327
         body_lines = [
@@ -898,8 +919,8 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
             f"s={self.sdp_info.session_name}",
             f"c=IN IP4 {call_info.server_ip}",
             "t=0 0",
-            f"m=audio {server_rtp_port} RTP/AVP {call_info.opus_payload_type}",
-            f"a=rtpmap:{call_info.opus_payload_type} opus/48000/2",
+            f"m=audio {server_rtp_port} RTP/AVP {codec.payload_type}",
+            f"a=rtpmap:{codec.rtpmap}",
             "a=ptime:20",
             "a=maxptime:150",
             "a=sendrecv",

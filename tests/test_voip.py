@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from voip_utils.codec import PCMA_CODEC, PCMU_CODEC, opus_codec
 from voip_utils.error import VoipError
+from voip_utils.rtp_audio import RtpG711Output
 from voip_utils.sip import CallInfo, SdpInfo, get_sip_endpoint
 from voip_utils.voip import (
     _RTP_PORT_ATTEMPTS,
@@ -246,3 +248,71 @@ def test_outgoing_call_rtp_address_must_be_an_ip_literal():
     call_info.server_ip = "proxy.example.com"
 
     assert _rtp_address(call_info) is None
+
+
+class G711RtpDatagramProtocol(MockRtpDatagramProtocol):
+    def __init__(self):
+        super().__init__()
+        self.set_codec(PCMU_CODEC)
+
+
+def test_g711_packet_is_decoded_to_16khz():
+    protocol = G711RtpDatagramProtocol()
+    transport = Mock()
+    transport.is_closing.return_value = False
+    protocol.connection_made(transport)
+
+    # 20 ms of mu-law silence at 8 kHz
+    protocol.datagram_received(_rtp_packet(0, b"\xff" * 160), ("127.0.0.1", 5004))
+
+    assert len(protocol.chunks) == 1
+    # About 20 ms of 16 kHz, 16-bit mono audio. The resampler keeps one
+    # sample of state between packets, so the first packet is a sample short.
+    assert abs(len(protocol.chunks[0]) - 640) <= 2
+    assert not any(protocol.chunks[0])
+
+
+def test_g711_output_packets():
+    output = RtpG711Output(codec=PCMA_CODEC)
+
+    # 40 ms of 16 kHz, 16-bit mono silence
+    packets = list(output.process_audio(bytes(1280), 16000, 2, 1, is_end=True))
+
+    assert len(packets) == 2
+    for packet in packets:
+        assert len(packet) == 12 + 160
+        assert packet[1] == 8  # PCMA payload type
+        assert packet[12:] == b"\xd5" * 160  # A-law silence
+    first_timestamp = struct.unpack(">L", packets[0][4:8])[0]
+    second_timestamp = struct.unpack(">L", packets[1][4:8])[0]
+    assert second_timestamp - first_timestamp == 160
+
+
+def test_set_codec_keeps_the_opus_encoder():
+    """Switching between Opus payload types keeps the encoder state."""
+    protocol = MockRtpDatagramProtocol()
+    # pylint: disable=protected-access
+    rtp_output = protocol._rtp_output
+
+    protocol.set_codec(opus_codec(107))
+
+    assert protocol._rtp_output is rtp_output
+    assert rtp_output.opus_payload_type == 107
+
+
+def test_rtp_server_uses_the_codec_from_the_call():
+    call_info = _call_info()
+    call_info.codec = PCMU_CODEC
+
+    async def run():
+        protocol = MockVoipDatagramProtocol()
+        await protocol._create_rtp_server(  # pylint: disable=protected-access
+            protocol.valid_protocol_factory, call_info, "127.0.0.1", _free_port_pair()
+        )
+        rtp_protocol = protocol._rtp_protocol  # pylint: disable=protected-access
+        codec = rtp_protocol._rtp_input.codec  # pylint: disable=protected-access
+        rtp_protocol.disconnect()
+        protocol._rtcp_protocol.disconnect()  # pylint: disable=protected-access
+        return codec
+
+    assert asyncio.run(run()) == PCMU_CODEC

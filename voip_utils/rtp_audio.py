@@ -11,10 +11,12 @@ import random
 import struct
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Union
 
 import opuslib_next as opuslib
 
+from . import g711
+from .codec import PCMA, PCMU_CODEC, RtpCodec
 from .const import OPUS_PAYLOAD_TYPE
 from .error import RtpError
 
@@ -277,3 +279,165 @@ class RtpOpusOutput:
         if is_end:
             # Clear audio buffer and state
             self.reset()
+
+
+@dataclass
+class RtpG711Input:
+    """Extracts audio from RTP packets with G.711 (PCMU or PCMA)."""
+
+    codec: RtpCodec = PCMU_CODEC
+    _resample_state: Any = None
+
+    def process_packet(
+        self,
+        rtp_bytes: bytes,
+        rate: int,
+        width: int,
+        channels: int,
+    ) -> bytes:
+        """Extract, decode, and return raw audio from RTP packet."""
+        if channels not in (1, 2):
+            raise ValueError("Only mono and stereo audio is supported")
+
+        if len(rtp_bytes) < 12:
+            raise RtpError("RTP packet is too small")
+
+        flags, payload_type = rtp_bytes[0], rtp_bytes[1] & 0x7F
+        if flags != 0b10000000:
+            raise RtpError("Padding and extension headers not supported")
+
+        if payload_type != self.codec.payload_type:
+            raise RtpError(
+                f"Expected payload type {self.codec.payload_type}, got {payload_type}"
+            )
+
+        # 8 kHz mono with 16-bit samples
+        audio_bytes = g711.decode(rtp_bytes[12:], self.codec.name == PCMA)
+
+        if rate != self.codec.clock_rate:
+            # State is kept between packets so the stream resamples smoothly
+            audio_bytes, self._resample_state = audioop.ratecv(
+                audio_bytes, 2, 1, self.codec.clock_rate, rate, self._resample_state
+            )
+
+        if width != 2:
+            audio_bytes = audioop.lin2lin(audio_bytes, 2, width)
+
+        if channels == 2:
+            audio_bytes = audioop.tostereo(audio_bytes, width, 1.0, 1.0)
+
+        return audio_bytes
+
+
+@dataclass
+class RtpG711Output:
+    """Prepares audio to send to an RTP client using G.711 (PCMU or PCMA)."""
+
+    codec: RtpCodec = PCMU_CODEC
+    frame_size: int = 160  # samples in 20 ms at 8 kHz
+
+    _rtp_flags: int = 0b10000000  # v2, no padding/extensions/CSRCs
+    _rtp_sequence_num: int = 0
+    _rtp_timestamp: int = 0
+    _rtp_ssrc: int = 0
+
+    _audio_buffer: bytes = None  # type: ignore[assignment]
+    _resample_state: Any = None
+
+    def __post_init__(self) -> None:
+        """Initialize state."""
+        # Recommended to start from random offsets to aid encryption (RFC 3550)
+        self._rtp_sequence_num = random.randint(0, 2**10)
+        self._rtp_timestamp = random.randint(1, 2**10)
+        self._rtp_ssrc = random.randint(0, 2**32 - 1)
+        self.reset()
+
+    def reset(self):
+        """Clear audio buffer and state."""
+        self._audio_buffer = b""
+        self._resample_state = None
+
+    def _packet(self, g711_bytes: bytes) -> bytes:
+        rtp_bytes = struct.pack(
+            ">BBHLL",
+            self._rtp_flags,
+            self.codec.payload_type,
+            self._rtp_sequence_num,
+            self._rtp_timestamp,
+            self._rtp_ssrc,
+        )
+        self._rtp_sequence_num = (self._rtp_sequence_num + 1) & 0xFFFF
+        self._rtp_timestamp = (self._rtp_timestamp + self.frame_size) & 0xFFFFFFFF
+        return rtp_bytes + g711_bytes
+
+    def silence_frame(self) -> bytes:
+        """Create RTP packet for silence frame."""
+        return self._packet(g711.encode(bytes(self.frame_size * 2), self._is_alaw))
+
+    @property
+    def _is_alaw(self) -> bool:
+        return self.codec.name == PCMA
+
+    def process_audio(
+        self,
+        audio_bytes: bytes,
+        rate: int,
+        width: int,
+        channels: int,
+        is_end: bool = False,
+    ) -> Iterable[bytes]:
+        """Process a chunk of raw audio and yield RTP packet(s)."""
+        if channels == 2:
+            audio_bytes = audioop.tomono(audio_bytes, width, 0.5, 0.5)
+        elif channels != 1:
+            raise ValueError("Only mono and stereo audio is supported")
+
+        if width != 2:
+            audio_bytes = audioop.lin2lin(audio_bytes, width, 2)
+
+        if rate != self.codec.clock_rate:
+            audio_bytes, self._resample_state = audioop.ratecv(
+                audio_bytes,
+                2,
+                1,
+                rate,
+                self.codec.clock_rate,
+                self._resample_state,
+            )
+
+        self._audio_buffer += audio_bytes
+        bytes_per_frame = self.frame_size * 2
+        if is_end:
+            # Pad the last frame with silence
+            remainder = len(self._audio_buffer) % bytes_per_frame
+            if remainder > 0:
+                self._audio_buffer += bytes(bytes_per_frame - remainder)
+
+        num_frames = len(self._audio_buffer) // bytes_per_frame
+        for i in range(num_frames):
+            offset = i * bytes_per_frame
+            frame = self._audio_buffer[offset : offset + bytes_per_frame]
+            yield self._packet(g711.encode(frame, self._is_alaw))
+
+        self._audio_buffer = self._audio_buffer[num_frames * bytes_per_frame :]
+
+        if is_end:
+            self.reset()
+
+
+RtpInput = Union[RtpOpusInput, RtpG711Input]
+RtpOutput = Union[RtpOpusOutput, RtpG711Output]
+
+
+def create_rtp_input(codec: RtpCodec) -> RtpInput:
+    """Create the RTP input that decodes the given codec."""
+    if codec.is_g711:
+        return RtpG711Input(codec=codec)
+    return RtpOpusInput(opus_payload_type=codec.payload_type)
+
+
+def create_rtp_output(codec: RtpCodec) -> RtpOutput:
+    """Create the RTP output that encodes the given codec."""
+    if codec.is_g711:
+        return RtpG711Output(codec=codec)
+    return RtpOpusOutput(opus_payload_type=codec.payload_type)

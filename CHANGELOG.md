@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Support G.711 (PCMU and PCMA) for phones and PBXs that do not offer Opus. Opus stays preferred and its behaviour is unchanged; G.711 is used only when the caller offers no Opus
+- Offer PCMU and PCMA after Opus in outgoing calls
+- `CallInfo` and `RtpInfo` gain `codec`, the negotiated codec; `RtpDatagramProtocol` gains `set_codec()`, called with it when the call's RTP server starts
+- `get_rtp_info()` parses the SDP for incoming calls too, and reports the Opus payload types and the first G.711 codec offered
+
 ## 0.5.1
 
 - Fix SSRC and timestamp resets across audio chunks and resets
