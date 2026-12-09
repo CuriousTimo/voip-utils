@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Answer REGISTER requests: 200 OK when `is_valid_registration()` accepts them, 403 Forbidden otherwise. It refuses all by default. Phones such as Yealink place no call at all, not even to an IP address, until their account is registered
+- Add `RegistrationInfo`, passed to `is_valid_registration()`; its `caller_endpoint` is the URI the phone's INVITEs carry in `From`
+
 ## 0.5.1
 
 - Fix SSRC and timestamp resets across audio chunks and resets

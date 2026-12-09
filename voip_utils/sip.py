@@ -22,6 +22,9 @@ _CRLF = "\r\n"
 
 VOIP_UTILS_AGENT = "voip-utils"
 
+# Registration lifetime granted when a REGISTER asks for none, in seconds
+_REGISTER_EXPIRES = 3600
+
 
 @dataclass
 class SdpInfo:
@@ -232,6 +235,21 @@ class CallInfo:
     def local_rtcp_port(self) -> int | None:
         """Get the local RTCP port."""
         return self.local_rtp_port + 1 if self.local_rtp_port is not None else None
+
+
+@dataclass
+class RegistrationInfo:
+    """Information gathered from a REGISTER message."""
+
+    # Address of record from the From header: the same URI identifies the
+    # caller when this phone places a call
+    caller_endpoint: SipEndpoint
+    contact_endpoint: SipEndpoint | None
+    headers: dict[str, str]
+    # Source address of the datagram the REGISTER arrived on
+    peer_address: Tuple[str, int]
+    # Seconds the registration lasts. 0 removes it.
+    expires: int
 
 
 @dataclass
@@ -787,6 +805,8 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
                         peer_address=addr,
                     )
                 )
+            elif method == "register":
+                self._answer_register(smsg, addr)
             elif method == "bye":
                 # Acknowlege the BYE message when the remote party hangs up
                 _LOGGER.debug("Received BYE message: %s", message)
@@ -865,6 +885,70 @@ class SipDatagramProtocol(asyncio.DatagramProtocol, ABC):
 
         except Exception:
             _LOGGER.exception("Unexpected error handling SIP message")
+
+    def is_valid_registration(self, registration: RegistrationInfo) -> bool:
+        """Return True to accept a REGISTER. Registrations are refused by default.
+
+        Phones such as Yealink place no call at all, not even to an IP address,
+        until their account is registered. Override this to let them register.
+        """
+        return False
+
+    def _answer_register(self, smsg: SipMessage, addr) -> None:
+        """Answer a REGISTER with 200 OK, or 403 Forbidden if it is not valid."""
+        if self.transport is None:
+            return
+
+        from_header = smsg.headers.get("from")
+        if not from_header:
+            raise VoipError("REGISTER without From header")
+
+        contact = smsg.headers.get("contact")
+        expires = smsg.headers.get("expires", str(_REGISTER_EXPIRES))
+        if not expires.isdigit():
+            expires = str(_REGISTER_EXPIRES)
+
+        registration = RegistrationInfo(
+            caller_endpoint=SipEndpoint(from_header),
+            contact_endpoint=(
+                SipEndpoint(contact) if contact and contact != "*" else None
+            ),
+            headers=smsg.headers,
+            peer_address=addr,
+            expires=int(expires),
+        )
+        accepted = self.is_valid_registration(registration)
+
+        to_header = smsg.headers.get("to", "")
+        if ";tag=" not in to_header:
+            to_header += f";tag={secrets.token_hex(8)}"
+
+        response_lines = [
+            "SIP/2.0 200 OK" if accepted else "SIP/2.0 403 Forbidden",
+            f"Via: {smsg.headers.get('via', '')}",
+            f"From: {from_header}",
+            f"To: {to_header}",
+            f"Call-ID: {smsg.headers.get('call-id', '')}",
+            f"CSeq: {smsg.headers.get('cseq', '')}",
+        ]
+        if accepted:
+            if registration.contact_endpoint is not None:
+                response_lines.append(f"Contact: {contact};expires={expires}")
+            response_lines.append(f"Expires: {expires}")
+        response_lines += [
+            f"User-Agent: {VOIP_UTILS_AGENT} 1.0",
+            "Content-Length: 0",
+        ]
+        response_bytes = (_CRLF.join(response_lines) + _CRLF + _CRLF).encode("utf-8")
+
+        _LOGGER.debug(
+            "%s REGISTER from %s for %s",
+            "Accepted" if accepted else "Refused",
+            addr,
+            registration.caller_endpoint.uri,
+        )
+        # Reply to where the request came from, as with rport (RFC 3581)
+        self.transport.sendto(response_bytes, addr)
 
     @abstractmethod
     def on_call(self, call_info: CallInfo):
